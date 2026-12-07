@@ -38,25 +38,33 @@ type bindingIssue struct {
 func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, inputDigest, contextDigest string) Report {
 	report := Report{
 		Format: Format, InputDigest: inputDigest, ContextDigest: contextDigest,
-		ExecutionVerified: false, Results: []Result{},
+		ExecutionVerified: false, Complete: true, Results: []Result{},
 	}
 	maxResults := opt.MaxResults
 	if maxResults < 1 {
 		maxResults = defaultMaxResults
 	}
-	for _, def := range defs {
+	for i, def := range defs {
 		remaining := maxResults - len(report.Results)
-		if remaining <= 1 {
-			report.Results = append(report.Results, reportLimitResult(def))
+		if remaining == 0 {
+			report.Complete = false
+			for _, omitted := range defs[i:] {
+				report.OmittedScenarios = append(report.OmittedScenarios, omitted.Name)
+			}
 			break
 		}
 		definitionOptions := opt
-		if definitionOptions.MaxBindings < 1 || definitionOptions.MaxBindings > remaining-1 {
-			definitionOptions.MaxBindings = remaining - 1
+		if definitionOptions.MaxBindings < 1 || definitionOptions.MaxBindings > remaining {
+			definitionOptions.MaxBindings = remaining
 		}
 		results := evaluateDefinition(def, provider, binder, definitionOptions)
 		if len(results) > remaining {
-			results = append(results[:remaining-1], reportLimitResult(def))
+			report.Complete = false
+			if remaining == 1 {
+				results = []Result{reportLimitResult(def)}
+			} else {
+				results = append(results[:remaining-1], reportLimitResult(def))
+			}
 		}
 		report.Results = append(report.Results, results...)
 	}
@@ -78,6 +86,7 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 		}
 		if result.Truncated {
 			report.Summary.Truncated++
+			report.Complete = false
 		}
 	}
 	return report
@@ -193,6 +202,9 @@ func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Op
 		}
 		result.Missing = uniqueSorted(result.Missing)
 		value, status, reason := scenarioValue(stepValues, excludeValues)
+		if value != Unknown {
+			result.Missing = []string{}
+		}
 		if value == Unknown && hasInvalid {
 			status, reason = StatusInputInvalid, "evaluation_invalid"
 		}
@@ -422,8 +434,6 @@ func reduce(kind string, children []expressionResult) expressionResult {
 	}
 	hasUnknown, hasInvalid, decisive := false, false, false
 	for _, child := range children {
-		out.Evidence = append(out.Evidence, child.Evidence...)
-		out.Missing = append(out.Missing, child.Missing...)
 		hasUnknown = hasUnknown || child.Value == Unknown
 		hasInvalid = hasInvalid || child.Status == StatusInputInvalid
 		if kind == "all" && child.Value == False {
@@ -443,6 +453,30 @@ func reduce(kind string, children []expressionResult) expressionResult {
 		} else {
 			out.Reason = "any_incomplete"
 		}
+	}
+	for _, child := range children {
+		include := false
+		switch {
+		case out.Value == Unknown:
+			include = child.Value == Unknown
+		case kind == "all" && out.Value == False:
+			include = child.Value == False
+		case kind == "any" && out.Value == True:
+			include = child.Value == True
+		default:
+			include = true
+		}
+		if include {
+			out.Evidence = append(out.Evidence, child.Evidence...)
+			if out.Value == Unknown {
+				out.Missing = append(out.Missing, child.Missing...)
+			}
+		}
+	}
+	if len(out.Evidence) > maxEvidenceItems {
+		out.Details["evidenceTruncated"] = true
+		out.Details["evidenceTotal"] = len(out.Evidence)
+		out.Evidence = out.Evidence[:maxEvidenceItems]
 	}
 	out.Missing = uniqueSorted(out.Missing)
 	return out
@@ -477,7 +511,7 @@ func resolve(v any, bindings map[string]any) any {
 		parts := strings.Split(path, ".")
 		root, ok := bindings[parts[0]]
 		if !ok {
-			return value
+			return missingBinding{Name: parts[0], Reason: "binding_unavailable:" + path}
 		}
 		current := root
 		for _, part := range parts[1:] {

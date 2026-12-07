@@ -74,13 +74,13 @@ func TestBuiltInSeedSummaryAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := Evaluate(defs, fixtureProvider{}, fixtureBinder{}, Options{}, "input", "context")
-	if report.Summary != (Summary{True: 2, Unknown: 1, Total: 3}) {
+	if report.Summary != (Summary{True: 1, Unknown: 2, Total: 3}) {
 		t.Fatalf("unexpected seed summary: %#v", report.Summary)
 	}
 	byScenario := report.SummariesByScenario()
 	if len(byScenario) != 3 || byScenario[0].Scenario != "failed-control-on-exposed-service" || byScenario[0].True != 1 ||
 		byScenario[1].Scenario != "secret-read-via-operator" || byScenario[1].Unknown != 1 ||
-		byScenario[2].Scenario != "service-account-token-pivot" || byScenario[2].True != 1 {
+		byScenario[2].Scenario != "service-account-token-pivot" || byScenario[2].Unknown != 1 {
 		t.Fatalf("unexpected per-scenario counts: %#v", byScenario)
 	}
 }

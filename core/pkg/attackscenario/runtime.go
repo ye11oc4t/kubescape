@@ -62,10 +62,15 @@ type KubescapeRuntime struct {
 	tokenBindings   map[string]attackpath.ServiceAccountBinding
 	readiness       map[string]ProviderReadiness
 	vulnerabilities VulnerabilitySource
+	scanInfo        *cautils.ScanInfo
 }
 
 type RuntimeInputs struct {
 	Vulnerabilities VulnerabilitySource
+	// ScanInfo describes the collection scope that produced session. It is
+	// required for conclusive negative results; a missing or filtered scope
+	// keeps affected providers unavailable instead of treating absence as FALSE.
+	ScanInfo *cautils.ScanInfo
 }
 
 // NewKubescapeRuntime creates the provider and binder used by Evaluate. The
@@ -84,6 +89,7 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 		tokenBindings:   map[string]attackpath.ServiceAccountBinding{},
 		readiness:       map[string]ProviderReadiness{},
 		vulnerabilities: inputs.Vulnerabilities,
+		scanInfo:        inputs.ScanInfo,
 	}
 	if session == nil || session.AllResources == nil {
 		r.setAllUnavailable("scan_session_unavailable")
@@ -106,13 +112,13 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 }
 
 func (r *KubescapeRuntime) setAllUnavailable(reason string) {
-	for _, name := range []string{"rbac.can", "identity.token", "exposure.service", "network.reaches", "posture.controlFailed", "crd.schemaField", "vulnerability.workload"} {
+	for _, name := range []string{"rbac.directlyAllows", "identity.token", "exposure.service", "network.reaches", "posture.controlFailed", "crd.schemaField", "vulnerability.workload"} {
 		r.readiness[name] = ProviderReadiness{Provider: name, Status: ProviderUnavailable, Reason: reason}
 	}
 }
 
 func (r *KubescapeRuntime) computeReadiness() {
-	r.readiness["rbac.can"] = r.require("rbac.can", rbacRequirements...)
+	r.readiness["rbac.directlyAllows"] = r.require("rbac.directlyAllows", rbacRequirements...)
 	r.readiness["identity.token"] = r.require("identity.token", podRequirement, serviceAccountRequirement)
 	r.readiness["crd.schemaField"] = r.require("crd.schemaField", crdRequirement)
 	r.readiness["posture.controlFailed"] = r.require("posture.controlFailed", serviceRequirement)
@@ -160,6 +166,9 @@ func (r *KubescapeRuntime) Readiness() []ProviderReadiness {
 }
 
 func (r *KubescapeRuntime) collectionComplete(requirement gvrRequirement) (bool, string) {
+	if ok, reason := r.scopeComplete(); !ok {
+		return false, reason
+	}
 	if r.session == nil || len(r.session.ListedGVRs) == 0 {
 		return false, "collection_status_unavailable:" + requirement.resource
 	}
@@ -173,12 +182,37 @@ func (r *KubescapeRuntime) collectionComplete(requirement gvrRequirement) (bool,
 			return false, "collection_partial:" + requirement.resource
 		}
 	}
+	for _, partial := range r.session.PartialGVRFailures {
+		if matchesGVR(partial.GVR, requirement) {
+			return false, "collection_partial:" + requirement.resource
+		}
+	}
 	for gvr, listed := range r.session.ListedGVRs {
 		if listed && matchesGVR(gvr, requirement) {
 			return true, ""
 		}
 	}
 	return false, "collection_not_listed:" + requirement.resource
+}
+
+func (r *KubescapeRuntime) scopeComplete() (bool, string) {
+	if r.scanInfo == nil {
+		return false, "collection_scope_unavailable"
+	}
+	if r.session == nil {
+		return false, "scan_session_unavailable"
+	}
+	switch {
+	case r.scanInfo.IncludeNamespaces != "" || r.scanInfo.ExcludedNamespaces != "":
+		return false, "collection_scope_namespaces_filtered"
+	case r.scanInfo.LabelSelector != "":
+		return false, "collection_scope_label_filtered"
+	case r.scanInfo.ScanObject != nil || r.session.SingleResourceScan != nil:
+		return false, "collection_scope_single_resource"
+	case r.scanInfo.IncludeKinds != "" || r.scanInfo.ExcludeKinds != "":
+		return false, "collection_scope_kinds_filtered"
+	}
+	return true, ""
 }
 
 func matchesGVR(gvr string, requirement gvrRequirement) bool {
@@ -196,8 +230,8 @@ func matchesGVR(gvr string, requirement gvrRequirement) bool {
 func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 	switch source {
 	case "rbac.subjects":
-		if !r.providerReady("rbac.can") {
-			return r.incomplete("rbac.can")
+		if !r.providerReady("rbac.directlyAllows") {
+			return r.incomplete("rbac.directlyAllows")
 		}
 		return completeDomain(r.rbacSubjects())
 	case "rbac.serviceAccounts":
@@ -219,21 +253,20 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 			return r.incomplete("network.reaches")
 		}
 		pods := r.resourcesByKind("Pod")
-		capacity := len(pods) * max(0, len(pods)-1)
+		total := len(pods) * max(0, len(pods)-1)
+		capacity := total
 		if limit > 0 && capacity > limit {
 			capacity = limit
 		}
 		values := make([]any, 0, capacity)
 		truncated := false
-		for _, sourcePod := range pods {
-			for _, targetPod := range pods {
-				if sourcePod.GetID() == targetPod.GetID() {
-					continue
-				}
+		for offset := 1; offset < len(pods); offset++ {
+			for sourceIndex, sourcePod := range pods {
 				if limit > 0 && len(values) >= limit {
 					truncated = true
 					break
 				}
+				targetPod := pods[(sourceIndex+offset)%len(pods)]
 				values = append(values, map[string]any{"source": resourceValue(sourcePod), "target": resourceValue(targetPod)})
 			}
 			if truncated {
@@ -242,7 +275,14 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 		}
 		domain := completeDomain(values)
 		domain.Truncated = truncated
+		domain.Total = total
+		domain.SelectionStrategy = "stable-round-robin"
 		return domain
+	case "network.podDeclaredPortFlows":
+		if !r.providerReady("network.reaches") {
+			return r.incomplete("network.reaches")
+		}
+		return r.podDeclaredPortFlows(limit)
 	case "posture.serviceControls":
 		if !r.providerReady("posture.controlFailed") || !r.providerReady("exposure.service") {
 			if !r.providerReady("posture.controlFailed") {
@@ -259,6 +299,100 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 	default:
 		return Domain{Complete: false, Reason: "binding_source_unsupported:" + source}
 	}
+}
+
+func (r *KubescapeRuntime) podDeclaredPortFlows(limit int) Domain {
+	pods := r.resourcesByKind("Pod")
+	type targetPort struct {
+		target   workloadinterface.IMetadata
+		port     int64
+		protocol string
+	}
+	var targets []targetPort
+	for _, target := range pods {
+		for _, port := range podDeclaredPorts(target) {
+			targets = append(targets, targetPort{target: target, port: port.port, protocol: port.protocol})
+		}
+	}
+	total := 0
+	for _, item := range targets {
+		total += len(pods)
+		if item.target != nil {
+			total--
+		}
+	}
+	capacity := total
+	if limit > 0 && capacity > limit {
+		capacity = limit
+	}
+	values := make([]any, 0, capacity)
+	for sourceOffset := 0; sourceOffset < len(pods); sourceOffset++ {
+		for targetIndex, item := range targets {
+			if limit > 0 && len(values) >= limit {
+				domain := completeDomain(values)
+				domain.Truncated, domain.Total, domain.SelectionStrategy = true, total, "stable-round-robin"
+				return domain
+			}
+			source := pods[(targetIndex+sourceOffset)%len(pods)]
+			if source.GetID() == item.target.GetID() {
+				continue
+			}
+			values = append(values, map[string]any{
+				"source": resourceValue(source), "target": resourceValue(item.target),
+				"port": item.port, "protocol": item.protocol,
+			})
+		}
+	}
+	domain := completeDomain(values)
+	domain.Total, domain.SelectionStrategy = total, "all"
+	return domain
+}
+
+type declaredPort struct {
+	port     int64
+	protocol string
+}
+
+func podDeclaredPorts(resource workloadinterface.IMetadata) []declaredPort {
+	if resource == nil || resource.GetKind() != "Pod" {
+		return nil
+	}
+	seen := map[string]declaredPort{}
+	for _, field := range []string{"containers", "initContainers"} {
+		containers, found, _ := unstructured.NestedSlice(resource.GetObject(), "spec", field)
+		if !found {
+			continue
+		}
+		for _, rawContainer := range containers {
+			container, ok := rawContainer.(map[string]any)
+			if !ok {
+				continue
+			}
+			ports, _ := container["ports"].([]any)
+			for _, rawPort := range ports {
+				row, ok := rawPort.(map[string]any)
+				if !ok {
+					continue
+				}
+				port, ok := intArg(row["containerPort"])
+				if !ok || port < 1 || port > 65535 {
+					continue
+				}
+				protocol, _ := row["protocol"].(string)
+				if protocol == "" {
+					protocol = string(corev1.ProtocolTCP)
+				}
+				protocol = strings.ToUpper(protocol)
+				seen[strconv.FormatInt(port, 10)+"/"+protocol] = declaredPort{port: port, protocol: protocol}
+			}
+		}
+	}
+	keys := sortedKeys(seen)
+	out := make([]declaredPort, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, seen[key])
+	}
+	return out
 }
 
 func (r *KubescapeRuntime) providerReady(name string) bool {
@@ -283,7 +417,7 @@ func completeDomain(values []any) Domain {
 	for _, key := range keys {
 		out = append(out, byDigest[key])
 	}
-	return Domain{Values: out, Complete: true}
+	return Domain{Values: out, Complete: true, Total: len(out), SelectionStrategy: "all"}
 }
 
 func (r *KubescapeRuntime) rbacSubjects() []any {
@@ -364,9 +498,6 @@ func (r *KubescapeRuntime) postureIncompleteReason() string {
 	if r.session == nil || r.session.Report == nil {
 		return "posture_report_unavailable"
 	}
-	if len(r.session.ScanCoverage.NotEvaluatedControls) > 0 {
-		return "posture_controls_not_evaluated"
-	}
 	if len(r.session.ScanCoverage.PolicyDegradations) > 0 {
 		return "posture_policy_input_degraded"
 	}
@@ -424,7 +555,7 @@ func (r *KubescapeRuntime) Evaluate(name string, args map[string]any) FactResult
 		return unknownFact(state.Reason, map[string]any{"fact": name})
 	}
 	switch name {
-	case "rbac.can":
+	case "rbac.directlyAllows":
 		return r.evaluateRBAC(args)
 	case "crd.schemaField":
 		return r.evaluateCRDSchema(args)
@@ -537,7 +668,7 @@ func resourceTarget(value any) (group, resource string, ok bool) {
 }
 
 func policyRuleAllows(verbs, groups, resources, resourceNames []string, verb, group, resource, resourceName string) (bool, bool) {
-	base := contains(verbs, verb) && contains(groups, group) && contains(resources, resource)
+	base := contains(verbs, verb) && contains(groups, group) && resourcePatternContains(resources, resource)
 	if !base {
 		return false, false
 	}
@@ -545,6 +676,21 @@ func policyRuleAllows(verbs, groups, resources, resourceNames []string, verb, gr
 		return true, true
 	}
 	return true, resourceName != "" && contains(resourceNames, resourceName)
+}
+
+func resourcePatternContains(patterns []string, resource string) bool {
+	for _, pattern := range patterns {
+		if pattern == "*" || pattern == resource {
+			return true
+		}
+		if strings.HasSuffix(pattern, "/*") {
+			base := strings.TrimSuffix(pattern, "/*")
+			if strings.HasPrefix(resource, base+"/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func contains(values []string, value string) bool {
@@ -773,12 +919,20 @@ func (r *KubescapeRuntime) evaluatePosture(args map[string]any) FactResult {
 		if control.GetID() != controlID {
 			continue
 		}
-		if cautils.ControlStatus(&r.session.Report.SummaryDetails, control).IsFailed() {
+		status := cautils.ControlStatus(&r.session.Report.SummaryDetails, control)
+		if status.IsFailed() {
 			return trueFact("posture_control_failed", []any{map[string]any{"controlID": controlID, "resourceID": resourceID}})
 		}
-		return falseFact("posture_control_not_failed")
+		switch status.GetSubStatus() {
+		case apis.SubStatusNotEvaluated, apis.SubStatusIncompleteCoverage, apis.SubStatusUnknown:
+			return unknownFact("posture_control_status_incomplete", map[string]any{"controlID": controlID, "resourceID": resourceID})
+		}
+		if status.Status() == apis.StatusPassed {
+			return falseFact("posture_control_passed")
+		}
+		return unknownFact("posture_control_status_unknown", map[string]any{"controlID": controlID, "resourceID": resourceID})
 	}
-	return falseFact("posture_control_not_associated")
+	return unknownFact("posture_control_not_associated", map[string]any{"controlID": controlID, "resourceID": resourceID})
 }
 
 func (r *KubescapeRuntime) findResource(value any) workloadinterface.IMetadata {
@@ -797,12 +951,24 @@ func (r *KubescapeRuntime) findResource(value any) workloadinterface.IMetadata {
 	kind, _ := row["kind"].(string)
 	namespace, _ := row["namespace"].(string)
 	name, _ := row["name"].(string)
+	apiVersion, _ := row["apiVersion"].(string)
+	var match workloadinterface.IMetadata
 	for _, resource := range r.resources {
-		if resource != nil && resource.GetKind() == kind && resource.GetNamespace() == namespace && resource.GetName() == name {
-			return resource
+		if resource == nil || resource.GetKind() != kind || resource.GetNamespace() != namespace || resource.GetName() != name {
+			continue
 		}
+		if apiVersion != "" {
+			candidateVersion, _ := resource.GetObject()["apiVersion"].(string)
+			if candidateVersion != apiVersion {
+				continue
+			}
+		}
+		if match != nil {
+			return nil
+		}
+		match = resource
 	}
-	return nil
+	return match
 }
 
 func workloadKey(kind, namespace, name string) string { return kind + "/" + namespace + "/" + name }

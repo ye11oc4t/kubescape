@@ -39,6 +39,15 @@ var (
 		"service-availability": {}, "restricted-read-modify": {},
 		"audit-tampering": {}, "recon": {},
 	}
+	validFacts = map[string]struct{}{
+		"rbac.directlyAllows": {}, "identity.token": {}, "exposure.service": {},
+		"network.reaches": {}, "posture.controlFailed": {}, "crd.schemaField": {},
+		"vulnerability.workload": {},
+	}
+	validBindingSources = map[string]struct{}{
+		"rbac.subjects": {}, "rbac.serviceAccounts": {}, "crd.namespacedKinds": {},
+		"network.podPairs": {}, "network.podDeclaredPortFlows": {}, "posture.serviceControls": {},
+	}
 	schemaOnce sync.Once
 	schemaDoc  *jsonschema.Schema
 	schemaErr  error
@@ -292,6 +301,11 @@ func validateDocument(doc wireDocument) error {
 		if len(binding.From) > 128 || len(binding.Values) > maxBindingValues {
 			return fmt.Errorf("invalid_binding: %s", name)
 		}
+		if hasFrom {
+			if _, ok := validBindingSources[binding.From]; !ok {
+				return fmt.Errorf("unsupported_binding_source: %s", binding.From)
+			}
+		}
 	}
 	if len(doc.Spec.Steps) == 0 || len(doc.Spec.Steps) > maxDefinitionSteps {
 		return fmt.Errorf("invalid_step_count: maximum=%d", maxDefinitionSteps)
@@ -312,9 +326,15 @@ func validateDocument(doc wireDocument) error {
 		if err := validateExpression(step.Require, 0, &expressionNodes); err != nil {
 			return fmt.Errorf("invalid_step_expression: %s: %w", step.ID, err)
 		}
+		if err := validateBindingReferences(step.Require, doc.Spec.Bind); err != nil {
+			return fmt.Errorf("invalid_step_expression: %s: %w", step.ID, err)
+		}
 	}
 	for i, expr := range doc.Spec.Exclude {
 		if err := validateExpression(expr, 0, &expressionNodes); err != nil {
+			return fmt.Errorf("invalid_exclude_expression: %d: %w", i, err)
+		}
+		if err := validateBindingReferences(expr, doc.Spec.Bind); err != nil {
 			return fmt.Errorf("invalid_exclude_expression: %d: %w", i, err)
 		}
 	}
@@ -346,6 +366,9 @@ func validateExpression(expr map[string]any, depth int, nodes *int) error {
 		if !ok || name == "" || len(name) > 128 {
 			return errors.New("invalid_fact_name")
 		}
+		if _, supported := validFacts[name]; !supported && !strings.HasPrefix(name, "external.") && !strings.HasPrefix(name, "heuristic.") {
+			return fmt.Errorf("unsupported_fact: %s", name)
+		}
 		return nil
 	}
 	if len(expr) != 1 {
@@ -369,6 +392,43 @@ func validateExpression(expr map[string]any, depth int, nodes *int) error {
 		}
 	}
 	return nil
+}
+
+func validateBindingReferences(expr map[string]any, bindings map[string]wireBinding) error {
+	var walkValue func(any) error
+	walkValue = func(value any) error {
+		switch typed := value.(type) {
+		case string:
+			if !strings.HasPrefix(typed, "$bindings.") {
+				return nil
+			}
+			path := strings.TrimPrefix(typed, "$bindings.")
+			parts := strings.Split(path, ".")
+			if path == "" || parts[0] == "" {
+				return fmt.Errorf("invalid_binding_reference: %s", typed)
+			}
+			if _, ok := bindings[parts[0]]; !ok {
+				return fmt.Errorf("unknown_binding_reference: %s", parts[0])
+			}
+		case map[string]any:
+			for _, key := range sortedKeys(typed) {
+				if key == "fact" {
+					continue
+				}
+				if err := walkValue(typed[key]); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for _, child := range typed {
+				if err := walkValue(child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walkValue(expr)
 }
 
 func walkFacts(expr map[string]any, fn func(string)) {

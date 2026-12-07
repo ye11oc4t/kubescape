@@ -120,6 +120,8 @@ type Report struct {
 	InputDigest       string   `json:"inputDigest,omitempty"`
 	ContextDigest     string   `json:"contextDigest,omitempty"`
 	ExecutionVerified bool     `json:"executionVerified"`
+	Complete          bool     `json:"complete"`
+	OmittedScenarios  []string `json:"omittedScenarios,omitempty"`
 	Results           []Result `json:"results"`
 	Summary           Summary  `json:"summary"`
 }
@@ -131,10 +133,12 @@ type Provider interface {
 }
 
 type Domain struct {
-	Values    []any
-	Complete  bool
-	Reason    string
-	Truncated bool
+	Values            []any
+	Complete          bool
+	Reason            string
+	Truncated         bool
+	Total             int
+	SelectionStrategy string
 }
 
 // Binder returns at most limit finite values for a binding source.

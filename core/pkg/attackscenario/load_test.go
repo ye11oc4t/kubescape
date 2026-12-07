@@ -25,7 +25,7 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 			t.Fatalf("unexpected builtin %d: %#v", i, def)
 		}
 	}
-	if defs[1].Ceiling != Unknown || defs[0].Ceiling != True || defs[2].Ceiling != True {
+	if defs[1].Ceiling != Unknown || defs[0].Ceiling != True || defs[2].Ceiling != Unknown {
 		t.Fatalf("unexpected ceilings: %s, %s, %s", defs[0].Ceiling, defs[1].Ceiling, defs[2].Ceiling)
 	}
 	var schema map[string]any
@@ -145,7 +145,7 @@ spec:
   steps:
     - id: ambiguous
       require:
-        fact: rbac.can
+        fact: rbac.directlyAllows
         all: []
 `)
 	if err := validateSchema(raw); err == nil {
@@ -153,6 +153,42 @@ spec:
 	}
 	if _, err := compile(raw, false, "test"); err == nil {
 		t.Fatal("loader accepted a fact expression with an aggregate operator")
+	}
+}
+
+func TestCompileRejectsUnknownFactsBindingSourcesAndReferences(t *testing.T) {
+	base := `apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: registry-test
+spec:
+  description: registry fixture
+  impact: recon
+  bind:
+    actor:
+      from: rbac.subjects
+  steps:
+    - id: check
+      require:
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
+        verb: get
+        resource: secrets
+`
+	if _, err := compile([]byte(base), false, "test"); err != nil {
+		t.Fatalf("valid registered definition failed: %v", err)
+	}
+	cases := map[string]string{
+		"fact":      strings.Replace(base, "rbac.directlyAllows", "rbac.typo", 1),
+		"source":    strings.Replace(base, "rbac.subjects", "rbac.subject", 1),
+		"reference": strings.Replace(base, "$bindings.actor.subject", "$bindings.actro.subject", 1),
+	}
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := compile([]byte(raw), false, "test"); err == nil {
+				t.Fatal("invalid registry reference was accepted")
+			}
+		})
 	}
 }
 

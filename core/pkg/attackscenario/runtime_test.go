@@ -1,6 +1,7 @@
 package attackscenario
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -13,7 +14,7 @@ import (
 
 func TestKubescapeRuntimeFailsClosedWithoutSession(t *testing.T) {
 	runtime := NewKubescapeRuntime(nil)
-	got := runtime.Evaluate("rbac.can", map[string]any{})
+	got := runtime.Evaluate("rbac.directlyAllows", map[string]any{})
 	if got.Value != Unknown || got.Status != StatusInputMissing {
 		t.Fatalf("nil session result = %+v, want UNKNOWN/INPUT_MISSING", got)
 	}
@@ -42,17 +43,17 @@ func TestKubescapeRuntimeRBACCanUsesCollectedRules(t *testing.T) {
 	})
 	session := testSession(actor, role, binding)
 	markListed(session, rbacRequirements...)
-	runtime := NewKubescapeRuntime(session)
+	runtime := newFullRuntime(session)
 	domain := runtime.Domain("rbac.subjects", 100)
 	if !domain.Complete || len(domain.Values) != 1 {
 		t.Fatalf("rbac subject domain = %+v", domain)
 	}
-	got := runtime.Evaluate("rbac.can", map[string]any{
+	got := runtime.Evaluate("rbac.directlyAllows", map[string]any{
 		"subject": map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"},
 		"verb":    "create", "resource": map[string]any{"group": "apps.example.io", "resource": "widgets"}, "namespace": "team",
 	})
 	if got.Value != True {
-		t.Fatalf("rbac.can = %+v, want TRUE", got)
+		t.Fatalf("rbac.directlyAllows = %+v, want TRUE", got)
 	}
 }
 
@@ -68,7 +69,7 @@ func TestKubescapeRuntimeNetworkAndTokenUseCollectedPods(t *testing.T) {
 	target := testPod("target", "10.0.0.11")
 	session := testSession(namespace, serviceAccount, source, target)
 	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement, serviceAccountRequirement)
-	runtime := NewKubescapeRuntime(session)
+	runtime := newFullRuntime(session)
 	domain := runtime.Domain("network.podPairs", 100)
 	if !domain.Complete || len(domain.Values) != 2 {
 		t.Fatalf("pod-pair domain = %+v", domain)
@@ -95,7 +96,7 @@ func TestNetworkPodPairDomainHonorsLimitBeforeAllocation(t *testing.T) {
 	})
 	session := testSession(namespace, serviceAccount, testPod("a", "10.0.0.1"), testPod("b", "10.0.0.2"), testPod("c", "10.0.0.3"))
 	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement, serviceAccountRequirement)
-	runtime := NewKubescapeRuntime(session)
+	runtime := newFullRuntime(session)
 	domain := runtime.Domain("network.podPairs", 2)
 	if len(domain.Values) != 2 || !domain.Truncated || !domain.Complete {
 		t.Fatalf("pod-pair domain = %+v, want two known values plus truncation", domain)
@@ -119,7 +120,7 @@ func TestKubescapeRuntimeStaticMirrorPodHasNoServiceAccountToken(t *testing.T) {
 	})
 	session := testSession(serviceAccount, mirror)
 	markListed(session, podRequirement, serviceAccountRequirement)
-	runtime := NewKubescapeRuntime(session)
+	runtime := newFullRuntime(session)
 
 	got := runtime.Evaluate("identity.token", map[string]any{"workload": resourceValue(mirror)})
 	if got.Value != False || got.Status != StatusEvaluated || got.Reason != "static_pod_has_no_service_account" {
@@ -166,7 +167,7 @@ func TestKubescapeRuntimeCRDSchemaField(t *testing.T) {
 	})
 	session := testSession(crd)
 	markListed(session, crdRequirement)
-	runtime := NewKubescapeRuntime(session)
+	runtime := newFullRuntime(session)
 	domain := runtime.Domain("crd.namespacedKinds", 100)
 	if !domain.Complete || len(domain.Values) != 1 {
 		t.Fatalf("CRD domain = %+v", domain)
@@ -194,7 +195,7 @@ func TestCRDOpenSchemaKeepsAbsentFieldUnknown(t *testing.T) {
 	})
 	session := testSession(crd)
 	markListed(session, crdRequirement)
-	runtime := NewKubescapeRuntime(session)
+	runtime := newFullRuntime(session)
 	domain := runtime.Domain("crd.namespacedKinds", 100)
 	got := runtime.Evaluate("crd.schemaField", map[string]any{"kind": domain.Values[0], "match": "secretRef.namespace"})
 	if got.Value != Unknown || got.Reason != "crd_schema_permits_unknown_fields" {
@@ -237,7 +238,7 @@ func TestKubescapeRuntimeExposedServiceWithFailedControl(t *testing.T) {
 		},
 	}
 	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
-	runtime := NewKubescapeRuntime(session)
+	runtime := newFullRuntime(session)
 	domain := runtime.Domain("posture.serviceControls", 100)
 	if !domain.Complete || len(domain.Values) != 1 {
 		t.Fatalf("service-control domain = %+v", domain)
@@ -255,7 +256,7 @@ func TestKubescapeRuntimeExposedServiceWithFailedControl(t *testing.T) {
 	}
 }
 
-func TestPostureDomainPreservesKnownFailuresButMarksCoverageIncomplete(t *testing.T) {
+func TestUnrelatedNotEvaluatedControlDoesNotPoisonKnownServiceFailure(t *testing.T) {
 	service := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "Service",
 		"metadata": map[string]any{"namespace": "team", "name": "public"},
@@ -272,11 +273,70 @@ func TestPostureDomainPreservesKnownFailuresButMarksCoverageIncomplete(t *testin
 	}
 	session.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{{ControlID: "C-missing"}}
 	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
-	runtime := NewKubescapeRuntime(session)
+	runtime := newFullRuntime(session)
 
 	domain := runtime.Domain("posture.serviceControls", 100)
-	if domain.Complete || domain.Reason != "posture_controls_not_evaluated" || len(domain.Values) != 1 {
-		t.Fatalf("posture domain = %+v, want one known failure plus incomplete coverage", domain)
+	if !domain.Complete || domain.Reason != "" || len(domain.Values) != 1 {
+		t.Fatalf("posture domain = %+v, want one known service failure", domain)
+	}
+}
+
+func TestKubescapeRuntimeFilteredScopesFailClosed(t *testing.T) {
+	actor := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata": map[string]any{"namespace": "team", "name": "actor"},
+	})
+	session := testSession(actor)
+	markListed(session, rbacRequirements...)
+	for name, scanInfo := range map[string]*cautils.ScanInfo{
+		"unknown":   nil,
+		"namespace": {IncludeNamespaces: "team"},
+		"label":     {LabelSelector: "app=api"},
+		"kind":      {IncludeKinds: "ServiceAccount"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: scanInfo})
+			got := runtime.Evaluate("rbac.directlyAllows", map[string]any{})
+			if got.Value != Unknown || got.Status != StatusInputMissing || !strings.HasPrefix(got.Reason, "collection_scope_") {
+				t.Fatalf("filtered scope result = %+v", got)
+			}
+		})
+	}
+}
+
+func TestPolicyRuleAllowsSubresourcePatterns(t *testing.T) {
+	base, allowed := policyRuleAllows([]string{"get"}, []string{""}, []string{"pods/*"}, nil, "get", "", "pods/log", "")
+	if !base || !allowed {
+		t.Fatalf("pods/* did not match pods/log: base=%v allowed=%v", base, allowed)
+	}
+	base, allowed = policyRuleAllows([]string{"get"}, []string{""}, []string{"pods/*"}, nil, "get", "", "pods", "")
+	if base || allowed {
+		t.Fatalf("pods/* unexpectedly matched pods: base=%v allowed=%v", base, allowed)
+	}
+}
+
+func TestPostureNonEvaluatedAndUnassociatedAreUnknown(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]any{"namespace": "team", "name": "public"},
+	})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{
+		service.GetID(): {
+			ResourceID: service.GetID(),
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+				ControlID: "C-skipped", Status: apis.StatusInfo{InnerStatus: apis.StatusSkipped, SubStatus: apis.SubStatusNotEvaluated},
+			}},
+		},
+	}
+	markListed(session, serviceRequirement)
+	runtime := newFullRuntime(session)
+	for _, controlID := range []string{"C-skipped", "C-not-associated"} {
+		got := runtime.Evaluate("posture.controlFailed", map[string]any{"control_id": controlID, "resource_id": service.GetID()})
+		if got.Value != Unknown || got.Status != StatusInputMissing {
+			t.Fatalf("%s = %+v, want UNKNOWN/INPUT_MISSING", controlID, got)
+		}
 	}
 }
 
@@ -302,6 +362,10 @@ func testSession(resources ...workloadinterface.IMetadata) *cautils.OPASessionOb
 		all[resource.GetID()] = resource
 	}
 	return &cautils.OPASessionObj{AllResources: all, ListedGVRs: map[string]bool{}}
+}
+
+func newFullRuntime(session *cautils.OPASessionObj) *KubescapeRuntime {
+	return NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
 }
 
 func TestKubescapeRuntimeVulnerabilityProviderIsInjectedNotCollected(t *testing.T) {

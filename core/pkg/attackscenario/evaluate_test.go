@@ -23,10 +23,11 @@ func (b fixtureBinder) Domain(source string, limit int) Domain {
 	podB := map[string]any{"resource_ref": map[string]any{"kind": "Pod", "namespace": "app", "name": "b"}}
 	service := map[string]any{"resource_ref": map[string]any{"kind": "Service", "namespace": "app", "name": "public"}}
 	values := map[string][]any{
-		"rbac.subjects":        {actor},
-		"rbac.serviceAccounts": {operator},
-		"crd.namespacedKinds":  {crd},
-		"network.podPairs":     {map[string]any{"source": podA, "target": podB}},
+		"rbac.subjects":                {actor},
+		"rbac.serviceAccounts":         {operator},
+		"crd.namespacedKinds":          {crd},
+		"network.podPairs":             {map[string]any{"source": podA, "target": podB}},
+		"network.podDeclaredPortFlows": {map[string]any{"source": podA, "target": podB, "port": int64(8443), "protocol": "TCP"}},
 		"posture.serviceControls": {map[string]any{
 			"service": service, "control_id": "control-a", "resource_id": "service/app/public",
 		}},
@@ -48,14 +49,14 @@ type fixtureProvider struct{ mode string }
 
 func (p fixtureProvider) Evaluate(name string, args map[string]any) FactResult {
 	value, reason := True, "fixture_true"
-	if name == "rbac.can" && args["verb"] == "get" && args["resource"] == "secrets" {
+	if name == "rbac.directlyAllows" && args["verb"] == "get" && args["resource"] == "secrets" {
 		if subject, ok := args["subject"].(map[string]any); ok && subject["username"] == "actor" {
 			value, reason = False, "fixture_actor_cannot_read_secret"
 		}
 	}
 	switch p.mode {
 	case "secret-false":
-		if name == "rbac.can" && args["verb"] == "create" {
+		if name == "rbac.directlyAllows" && args["verb"] == "create" {
 			value, reason = False, "fixture_create_denied"
 		}
 	case "token-false":
@@ -292,6 +293,34 @@ func TestReportResultBudgetAddsCoverageUnknown(t *testing.T) {
 	report := Evaluate([]Definition{def}, tableProvider{"t": False}, nil, Options{MaxResults: 3}, "", "")
 	if report.Summary.Total != 3 || report.Summary.False != 2 || report.Summary.Unknown != 1 || report.Summary.Truncated != 1 {
 		t.Fatalf("budget summary = %#v", report.Summary)
+	}
+}
+
+func TestReportResultBudgetNeverOverflowsAndNamesOmittedScenarios(t *testing.T) {
+	definition := func(name string) Definition {
+		return Definition{Name: name, Impact: "recon", Ceiling: True, Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}}}
+	}
+	report := Evaluate([]Definition{definition("a"), definition("b"), definition("c")}, tableProvider{"t": True}, nil, Options{MaxResults: 2}, "", "")
+	if len(report.Results) != 2 || report.Summary.Total != 2 {
+		t.Fatalf("result cap overflowed: results=%d summary=%#v", len(report.Results), report.Summary)
+	}
+	if report.Complete || !reflect.DeepEqual(report.OmittedScenarios, []string{"c"}) {
+		t.Fatalf("omission metadata = complete:%v omitted:%#v", report.Complete, report.OmittedScenarios)
+	}
+}
+
+func TestAggregateEvidenceContainsOnlyDecisiveChildrenAndIsCapped(t *testing.T) {
+	children := make([]expressionResult, 0, maxEvidenceItems+10)
+	children = append(children, expressionResult{FactResult: trueFact("irrelevant_true", []any{"not-decisive"})})
+	for i := 0; i < maxEvidenceItems+9; i++ {
+		children = append(children, expressionResult{FactResult: falseFactWithEvidence("decisive_false", []any{i})})
+	}
+	got := reduce("all", children)
+	if got.Value != False || len(got.Evidence) != maxEvidenceItems {
+		t.Fatalf("aggregate = value:%s evidence:%d", got.Value, len(got.Evidence))
+	}
+	if got.Evidence[0] == "not-decisive" || got.Details["evidenceTruncated"] != true || got.Details["evidenceTotal"] != maxEvidenceItems+9 {
+		t.Fatalf("aggregate evidence metadata = evidence:%#v details:%#v", got.Evidence, got.Details)
 	}
 }
 
