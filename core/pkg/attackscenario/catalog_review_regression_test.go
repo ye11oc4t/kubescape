@@ -196,10 +196,281 @@ func TestAdmissionWorkloadRuleOverlapUsesAllRequestDimensions(t *testing.T) {
 		{name: "wildcards overlap", left: rule("*", "*", "*", "*"), right: rule("UPDATE", "batch", "v1", "jobs"), want: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := admissionWorkloadRulesOverlap([]admissionWorkloadRule{test.left}, []admissionWorkloadRule{test.right}); got != test.want {
+			remaining := 128
+			got, complete := admissionWorkloadRulesOverlap([]admissionWorkloadRule{test.left}, []admissionWorkloadRule{test.right}, &remaining)
+			if !complete || got != test.want {
 				t.Fatalf("overlap = %t, want %t", got, test.want)
 			}
 		})
+	}
+}
+
+func TestNativeMutationCorrelatesSelectorsAndResourceNames(t *testing.T) {
+	tests := []struct {
+		name            string
+		operation       string
+		selectorField   string
+		policySelector  map[string]any
+		bindingSelector map[string]any
+		policyNames     []any
+		bindingNames    []any
+		want            Value
+	}{
+		{
+			name:            "object selector label transition on update",
+			operation:       "UPDATE",
+			policySelector:  map[string]any{"matchLabels": map[string]any{"app": "worker"}},
+			bindingSelector: map[string]any{"matchLabels": map[string]any{"app": "web"}},
+			want:            True,
+		},
+		{
+			name:            "disjoint object selectors on create",
+			operation:       "CREATE",
+			policySelector:  map[string]any{"matchLabels": map[string]any{"app": "worker"}},
+			bindingSelector: map[string]any{"matchLabels": map[string]any{"app": "web"}},
+			want:            False,
+		},
+		{
+			name:            "disjoint namespace selectors on update",
+			operation:       "UPDATE",
+			selectorField:   "namespaceSelector",
+			policySelector:  map[string]any{"matchLabels": map[string]any{"team": "blue"}},
+			bindingSelector: map[string]any{"matchLabels": map[string]any{"team": "green"}},
+			want:            False,
+		},
+		{
+			name: "disjoint resource names", operation: "UPDATE", policyNames: []any{"worker"}, bindingNames: []any{"web"}, want: False,
+		},
+		{
+			name:            "same selector and name",
+			operation:       "UPDATE",
+			policySelector:  map[string]any{"matchLabels": map[string]any{"app": "worker"}},
+			bindingSelector: map[string]any{"matchLabels": map[string]any{"app": "worker"}},
+			policyNames:     []any{"worker"}, bindingNames: []any{"worker"}, want: True,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			selectorField := test.selectorField
+			if selectorField == "" {
+				selectorField = "objectSelector"
+			}
+			policyRule := map[string]any{
+				"operations": []any{test.operation}, "apiGroups": []any{""}, "apiVersions": []any{"v1"}, "resources": []any{"pods"},
+			}
+			if test.policyNames != nil {
+				policyRule["resourceNames"] = test.policyNames
+			}
+			policyObject := nativeMutationPolicyObject("policy", policyRule)
+			if test.policySelector != nil {
+				policyObject["spec"].(map[string]any)["matchConstraints"].(map[string]any)[selectorField] = test.policySelector
+			}
+			bindingRule := map[string]any{
+				"operations": []any{test.operation}, "apiGroups": []any{""}, "apiVersions": []any{"v1"}, "resources": []any{"pods"},
+			}
+			if test.bindingNames != nil {
+				bindingRule["resourceNames"] = test.bindingNames
+			}
+			matchResources := map[string]any{"resourceRules": []any{bindingRule}}
+			if test.bindingSelector != nil {
+				matchResources[selectorField] = test.bindingSelector
+			}
+			binding := testResource(map[string]any{
+				"apiVersion": "admissionregistration.k8s.io/v1alpha1", "kind": "MutatingAdmissionPolicyBinding",
+				"metadata": map[string]any{"name": "binding"},
+				"spec":     map[string]any{"policyName": "policy", "matchResources": matchResources},
+			})
+			session := testSession(testResource(policyObject), binding)
+			markListed(session, mutatingPolicyRequirement, mutatingPolicyBindingRequirement)
+			result := newFullRuntime(session).Evaluate("admission.mutationConfigured", map[string]any{"mechanism": "native-policy"})
+			if result.Value != test.want {
+				t.Fatalf("result = %#v, want %s", result, test.want)
+			}
+		})
+	}
+}
+
+func TestNativeMutationNamedExclusionDoesNotExcludeOtherNames(t *testing.T) {
+	policy := testResource(nativeMutationPolicyObject("policy", map[string]any{
+		"operations": []any{"UPDATE"}, "apiGroups": []any{""}, "apiVersions": []any{"v1"}, "resources": []any{"pods"},
+	}))
+	binding := testResource(map[string]any{
+		"apiVersion": "admissionregistration.k8s.io/v1alpha1", "kind": "MutatingAdmissionPolicyBinding",
+		"metadata": map[string]any{"name": "binding"},
+		"spec": map[string]any{
+			"policyName": "policy",
+			"matchResources": map[string]any{"excludeResourceRules": []any{map[string]any{
+				"operations": []any{"UPDATE"}, "apiGroups": []any{""}, "apiVersions": []any{"v1"}, "resources": []any{"pods"}, "resourceNames": []any{"skip-me"},
+			}}},
+		},
+	})
+	session := testSession(policy, binding)
+	markListed(session, mutatingPolicyRequirement, mutatingPolicyBindingRequirement)
+	result := newFullRuntime(session).Evaluate("admission.mutationConfigured", map[string]any{"mechanism": "native-policy"})
+	if result.Value != True {
+		t.Fatalf("named exclusion result = %#v, want TRUE for another Pod name", result)
+	}
+}
+
+func TestNativeMutationParameterCoverageIsRequired(t *testing.T) {
+	policyObject := nativeMutationPolicyObject("policy", map[string]any{
+		"operations": []any{"CREATE"}, "apiGroups": []any{""}, "apiVersions": []any{"v1"}, "resources": []any{"pods"},
+	})
+	policyObject["spec"].(map[string]any)["paramKind"] = map[string]any{"apiVersion": "example.test/v1", "kind": "PolicyParam"}
+	binding := testResource(map[string]any{
+		"apiVersion": "admissionregistration.k8s.io/v1alpha1", "kind": "MutatingAdmissionPolicyBinding",
+		"metadata": map[string]any{"name": "binding"},
+		"spec": map[string]any{
+			"policyName": "policy", "paramRef": map[string]any{"name": "missing", "parameterNotFoundAction": "Allow"},
+		},
+	})
+	session := testSession(testResource(policyObject), binding)
+	markListed(session, mutatingPolicyRequirement, mutatingPolicyBindingRequirement)
+	result := newFullRuntime(session).Evaluate("admission.mutationConfigured", map[string]any{"mechanism": "native-policy"})
+	if result.Value != Unknown {
+		t.Fatalf("missing parameter result = %#v, want UNKNOWN", result)
+	}
+}
+
+func TestAdmissionOverlapBudgetRejectsPairwiseExplosion(t *testing.T) {
+	left := make([]admissionWorkloadRule, 200)
+	right := make([]admissionWorkloadRule, 200)
+	for i := range left {
+		left[i] = admissionWorkloadRule{operations: []string{"CREATE"}, groups: []string{""}, versions: []string{"v1"}, resources: []string{"pods"}}
+		right[i] = admissionWorkloadRule{operations: []string{"UPDATE"}, groups: []string{""}, versions: []string{"v1"}, resources: []string{"pods"}}
+	}
+	remaining := 32
+	if overlap, complete := admissionWorkloadRulesOverlap(left, right, &remaining); overlap || complete {
+		t.Fatalf("wide disjoint overlap = (%t, %t), want bounded incomplete", overlap, complete)
+	}
+}
+
+func TestWebhookMutationHonorsConditionsScopeAndSubresources(t *testing.T) {
+	tests := []struct {
+		name      string
+		condition string
+		scope     string
+		resource  string
+		want      Value
+	}{
+		{name: "literal false", condition: "false", resource: "pods", want: False},
+		{name: "dynamic condition", condition: "object.metadata.name == 'api'", resource: "pods", want: Unknown},
+		{name: "cluster scope", scope: "Cluster", resource: "pods", want: False},
+		{name: "status subresource", resource: "deployments/status", want: False},
+		{name: "active namespaced rule", condition: "true", scope: "Namespaced", resource: "deployments", want: True},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			rule := map[string]any{"operations": []any{"UPDATE"}, "apiGroups": []any{"apps"}, "resources": []any{test.resource}}
+			if test.resource == "pods" {
+				rule["apiGroups"] = []any{""}
+			}
+			if test.scope != "" {
+				rule["scope"] = test.scope
+			}
+			webhook := map[string]any{"rules": []any{rule}}
+			if test.condition != "" {
+				webhook["matchConditions"] = []any{map[string]any{"name": "condition", "expression": test.condition}}
+			}
+			configuration := testResource(map[string]any{
+				"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration",
+				"metadata": map[string]any{"name": "test"}, "webhooks": []any{webhook},
+			})
+			session := testSession(configuration)
+			markListed(session, mutatingWebhookRequirement)
+			result := newFullRuntime(session).Evaluate("admission.mutationConfigured", map[string]any{"mechanism": "webhook"})
+			if result.Value != test.want {
+				t.Fatalf("result = %#v, want %s", result, test.want)
+			}
+		})
+	}
+}
+
+func TestTemplateSecretReaderRequiresExistingAccountAndAcceptsNamedGrant(t *testing.T) {
+	cronJob := testResource(map[string]any{
+		"apiVersion": "batch/v1", "kind": "CronJob", "metadata": map[string]any{"namespace": "team", "name": "backup"},
+		"spec": map[string]any{"jobTemplate": map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+			"serviceAccountName": "reader", "containers": []any{map[string]any{"name": "job", "image": "example.invalid/job"}}, "restartPolicy": "Never",
+		}}}}},
+	})
+	role := testResource(clusterRoleObject("named-reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, []any{"db-password"})}))
+	binding := testResource(clusterRoleBindingObject("named-reader", "named-reader", "team", "reader"))
+
+	withoutAccount := testSession(cronJob, role, binding)
+	markListed(withoutAccount, append([]gvrRequirement{cronJobRequirement, serviceAccountRequirement}, rbacRequirements...)...)
+	result := newFullRuntime(withoutAccount).Evaluate("workload.templateCapability", map[string]any{"mode": "scheduled-secret-reader"})
+	if result.Value != False {
+		t.Fatalf("deleted ServiceAccount result = %#v, want FALSE", result)
+	}
+
+	withAccount := testSession(cronJob, testResource(serviceAccountObject("team", "reader")), role, binding)
+	markListed(withAccount, append([]gvrRequirement{cronJobRequirement, serviceAccountRequirement}, rbacRequirements...)...)
+	result = newFullRuntime(withAccount).Evaluate("workload.templateCapability", map[string]any{"mode": "scheduled-secret-reader"})
+	if result.Value != True {
+		t.Fatalf("named Secret grant result = %#v, want TRUE", result)
+	}
+}
+
+func TestAPIServiceBackendRequiresConfiguredServicePort(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "extension"},
+		"spec": map[string]any{"ports": []any{map[string]any{"port": int64(8443)}}, "selector": map[string]any{"app": "extension"}},
+	})
+	apiServiceObject := map[string]any{
+		"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService", "metadata": map[string]any{"name": "v1.example.test"},
+		"spec": map[string]any{"service": map[string]any{"namespace": "team", "name": "extension"}},
+	}
+	evaluate := func() FactResult {
+		session := testSession(service, testResource(apiServiceObject))
+		markListed(session, serviceRequirement, apiServiceRequirement)
+		return newFullRuntime(session).Evaluate("apiregistration.serviceBackend", map[string]any{})
+	}
+	if result := evaluate(); result.Value != False {
+		t.Fatalf("default 443 against 8443-only Service = %#v, want FALSE", result)
+	}
+	apiServiceObject["spec"].(map[string]any)["service"].(map[string]any)["port"] = int64(8443)
+	if result := evaluate(); result.Value != True {
+		t.Fatalf("explicit 8443 backend = %#v, want TRUE", result)
+	}
+}
+
+func TestReferenceAbsenceRequiresSourceCollectionCoverage(t *testing.T) {
+	safe := testResource(map[string]any{
+		"apiVersion": "example.test/v1", "kind": "Widget", "metadata": map[string]any{"namespace": "team", "name": "safe"},
+		"spec": map[string]any{"mode": "safe"},
+	})
+	result := newFullRuntime(testSession(safe)).Evaluate("controller.localResourceReference", map[string]any{})
+	if result.Value != Unknown {
+		t.Fatalf("unverified safe source inventory = %#v, want UNKNOWN", result)
+	}
+
+	risky := testResource(map[string]any{
+		"apiVersion": "example.test/v1", "kind": "Widget", "metadata": map[string]any{"namespace": "team", "name": "risky"},
+		"spec": map[string]any{"path": "../etc/config"},
+	})
+	result = newFullRuntime(testSession(risky)).Evaluate("controller.localResourceReference", map[string]any{})
+	if result.Value != True {
+		t.Fatalf("observed risky reference = %#v, want TRUE", result)
+	}
+}
+
+func TestServiceExposureCompositionBoundsServiceRouteProduct(t *testing.T) {
+	resources := make([]workloadinterface.IMetadata, 0, 258)
+	for i := 0; i < 129; i++ {
+		resources = append(resources, testResource(map[string]any{
+			"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": fmt.Sprintf("service-%03d", i)},
+			"spec": map[string]any{"selector": map[string]any{"app": "backend"}, "ports": []any{map[string]any{"port": int64(80)}}, "type": "ClusterIP"},
+		}))
+		resources = append(resources, testResource(map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": map[string]any{"namespace": "team", "name": fmt.Sprintf("route-%03d", i)},
+			"spec": map[string]any{},
+		}))
+	}
+	session := testSession(resources...)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement, podRequirement)
+	result := newFullRuntime(session).Evaluate("exposure.serviceWithBackend", map[string]any{})
+	if result.Value != Unknown || result.Reason != "service_exposure_inventory_too_wide" {
+		t.Fatalf("wide service/route product = %#v, want bounded UNKNOWN", result)
 	}
 }
 
