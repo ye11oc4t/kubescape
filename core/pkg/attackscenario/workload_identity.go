@@ -33,6 +33,10 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[strin
 
 func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(args map[string]any, ruleBudget int) FactResult {
 	kind, kindOK := optionalStringArg(args, "kind")
+	_, kindPresent := args["kind"]
+	if kindPresent && !kindOK {
+		return invalidFact("invalid_workload_kind")
+	}
 	workloadValue, workloadPresent := args["workload"]
 	workload := r.findResource(workloadValue)
 	if workloadPresent && workload == nil {
